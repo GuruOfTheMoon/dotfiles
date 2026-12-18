@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# genshin-watchdog — detect Genshin Impact freezes and preserve evidence.
+#
+# Detection: _NET_WM_PING to the game window (the canonical X11
+# "application not responding" test). A client that stops answering for
+# several probes *while still burning CPU* is considered hung.
+#
+# On a hang: runs genshin-hang-capture (winedbg backtraces of all threads,
+# /proc state, kernel log, GPU stats, screenshot) and notifies via
+# desktop notification. It never kills the game.
+#
+# Tunables (environment):
+#   WATCHDOG_INTERVAL=3       seconds between probes
+#   WATCHDOG_PING_TIMEOUT=2   seconds to wait for a pong
+#   WATCHDOG_FAILS=8          consecutive failures before capture (~40 s)
+#   WATCHDOG_CPU_MIN=20       min process CPU% during a failure
+#   WATCHDOG_COOLDOWN=600     seconds between captures for the same pid
+#   WATCHDOG_MAX_CAPTURES=4   captures per game process
+
+set -uo pipefail
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+PROC_NAME="${GAME_PROC:-GenshinImpact.e}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/genshin-watchdog"
+mkdir -p "$STATE_DIR"
+LOG="$STATE_DIR/watchdog.log"
+LOCK="$STATE_DIR/watchdog.lock"
+
+INTERVAL="${WATCHDOG_INTERVAL:-3}"
+PING_TIMEOUT="${WATCHDOG_PING_TIMEOUT:-2}"
+FAILS_NEEDED="${WATCHDOG_FAILS:-8}"
+CPU_MIN="${WATCHDOG_CPU_MIN:-20}"
+COOLDOWN="${WATCHDOG_COOLDOWN:-600}"
+MAX_CAPTURES="${WATCHDOG_MAX_CAPTURES:-4}"
+
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    echo "genshin-watchdog: already running" >&2
+    exit 0
+fi
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+rotate_log() {
+    if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 2000000 ]; then
+        mv -f "$LOG" "$LOG.1"
+    fi
+}
+
+# total process CPU time in clock ticks (utime+stime, 100 Hz)
+cpu_ticks() {
+    local s
+    s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+    s="${s##*) }"
+    # shellcheck disable=SC2086
+    set -- $s
+    echo $((${12} + ${13}))
+}
+
+fails=0
+nowin=0
+cur_pid=""
+captures=0
+last_capture=0
+
+rotate_log
+log "started: interval=${INTERVAL}s timeout=${PING_TIMEOUT}s fails=${FAILS_NEEDED} cpu_min=${CPU_MIN}% cooldown=${COOLDOWN}s max=${MAX_CAPTURES}"
+
+trap 'log "stopped"; exit 0' TERM INT
+
+while :; do
+    pid="$(pgrep -x "$PROC_NAME" 2>/dev/null | head -1)"
+
+    if [ -z "$pid" ] || [ ! -d "/proc/$pid" ]; then
+        if [ -n "$cur_pid" ]; then
+            log "process $cur_pid gone"
+        fi
+        cur_pid=""; fails=0; nowin=0; captures=0; last_capture=0
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    if [ "$pid" != "$cur_pid" ]; then
+        log "watching pid=$pid ($(cat "/proc/$pid/comm" 2>/dev/null))"
+        cur_pid="$pid"; fails=0; nowin=0; captures=0; last_capture=0
+    fi
+
+    genshin-ping --pid "$pid" --timeout "$PING_TIMEOUT" >/dev/null 2>&1
+    rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        if [ "$fails" -ne 0 ]; then
+            log "pid=$pid responsive again after $fails failed probe(s)"
+        fi
+        fails=0; nowin=0
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    if [ "$rc" -eq 2 ]; then
+        # no window yet (startup) or window already gone: not a hang signal
+        fails=0
+        nowin=$((nowin + 1))
+        if [ "$nowin" -eq 10 ]; then
+            log "pid=$pid: no viewable window with this pid after 10 probes"
+        fi
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    # rc == 1: no pong. Only trust it if the process is actually spinning.
+    t1="$(cpu_ticks "$pid")" || { sleep "$INTERVAL"; continue; }
+    sleep 1
+    t2="$(cpu_ticks "$pid")" || { sleep "$INTERVAL"; continue; }
+    cpu=$((t2 - t1))
+
+    if [ "$cpu" -lt "$CPU_MIN" ]; then
+        if [ "$fails" -ne 0 ]; then
+            log "pid=$pid unresponsive but idle (cpu=${cpu}%) - ignoring"
+        fi
+        fails=0
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    fails=$((fails + 1))
+    log "pid=$pid no pong (${fails}/${FAILS_NEEDED}) cpu=${cpu}%"
+
+    now="$(date +%s)"
+    if [ "$fails" -ge "$FAILS_NEEDED" ] \
+       && [ "$captures" -lt "$MAX_CAPTURES" ] \
+       && [ $((now - last_capture)) -ge "$COOLDOWN" ]; then
+        log "CAPTURE pid=$pid after $fails failed probes (cpu=${cpu}%)"
+        report="$(genshin-hang-capture --pid "$pid" \
+            --reason "auto: no X11 pong for $fails probes, cpu=${cpu}%" 2>&1)"
+        log "capture: ${report:-failed}"
+        last_capture="$now"
+        captures=$((captures + 1))
+        fails=0
+    fi
+
+    sleep "$INTERVAL"
+done

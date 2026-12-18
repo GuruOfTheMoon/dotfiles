@@ -14,7 +14,7 @@ input {
     touchpad {
         tap // Enable tap-to-click
         natural-scroll // Enable natural (macOS-style) scrolling
-        
+
         // 1. Acceleration Profile
         // "adaptive" uses a heavy deceleration curve for micro-movements.
         // Switching to "flat" provides 1:1 linear tracking with zero initial lag.
@@ -41,8 +41,8 @@ input {
     mouse {
         // If you want to disable Mouse Acceleration,
         // uncomment the lines below.
-        //accel-profile "flat"
-        //accel-speed 0.0
+        accel-profile "flat"
+        accel-speed 0.0
     }
 
     focus-follows-mouse // Automatically focus windows under the mouse pointer

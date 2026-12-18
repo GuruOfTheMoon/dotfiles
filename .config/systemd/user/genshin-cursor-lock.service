@@ -1,0 +1,16 @@
+[Unit]
+Description=Confine mouse to Genshin Impact's monitor while focused (niri)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/genshin-cursor-lock watch
+# Always put the outputs back, even on stop/restart.
+ExecStop=%h/.local/bin/genshin-cursor-lock restore
+Restart=always
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=default.target

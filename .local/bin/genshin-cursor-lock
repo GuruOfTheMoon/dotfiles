@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""genshin-cursor-lock - keep the mouse on Genshin Impact's monitor.
+
+Why this works
+--------------
+niri (26.04) has no per-window "grab mouse when focused" rule yet.  It does,
+however, clip relative pointer motion at output boundaries and refuses to move
+the pointer through gaps between outputs (src/input/mod.rs, on_pointer_motion).
+
+So while Genshin is focused we move every *other* output to a far-away logical
+position.  The resulting gap is an invisible wall around the game's monitor.
+When the game loses focus the original output positions are restored exactly.
+
+This is a monitor-level lock, which matches your setup: the game is a
+borderless 2560x1440 window tiled full-screen on DP-2.  It does not use
+exclusive fullscreen, does not touch the game, and does not affect screen
+capture / the Genshin Map Overlay / FSR.
+
+Commands
+--------
+  on        lock now (if Genshin is not focused: arm, lock once it is)
+  off       unlock and pause auto-locking until Genshin loses focus
+  toggle    on/off
+  status    show current state
+  watch     daemon: lock while Genshin is focused, unlock otherwise
+
+State is kept in $XDG_STATE_HOME/genshin-cursor-lock/ (default
+~/.local/state/genshin-cursor-lock).  `off` restores the exact positions
+recorded by `on`, so recovery never depends on remembering numbers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+UID = os.getuid()
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "genshin-cursor-lock"
+STATE_FILE = STATE_DIR / "state.json"
+MANUAL_OFF = STATE_DIR / "manual-off"
+WATCH_LOCK = STATE_DIR / "watch.lock"
+LOG_FILE = STATE_DIR / "lock.log"
+
+# A gap this large makes the boundary a stone wall (niri clamps motion to the
+# output the pointer was previously on).  Small gaps can be jumped when the
+# mouse is moved very fast.
+GAP = 9999
+
+GAME_TITLE = "genshin impact"
+
+POLL_SECONDS = 0.25
+
+
+# ---------------------------------------------------------------- utilities
+
+class LockError(RuntimeError):
+    pass
+
+
+def _mkdirs() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def log(msg: str) -> None:
+    _mkdirs()
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+    except OSError:
+        pass
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def niri_socket() -> str | None:
+    sock = os.environ.get("NIRI_SOCKET")
+    if sock and os.path.exists(sock):
+        return sock
+    cands = glob.glob(f"/run/user/{UID}/niri.wayland-*.sock")
+    cands = [c for c in cands if os.path.exists(c)]
+    if not cands:
+        return None
+    return max(cands, key=os.path.getmtime)
+
+
+def niri_env() -> dict[str, str]:
+    env = os.environ.copy()
+    sock = niri_socket()
+    if sock:
+        env["NIRI_SOCKET"] = sock
+    return env
+
+
+def niri(*args: str, json_out: bool = False):
+    try:
+        proc = subprocess.run(
+            ["niri", "msg", *(["--json"] if json_out else []), *args],
+            env=niri_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LockError(f"niri msg failed: {exc}") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise LockError(f"niri msg {' '.join(args)}: {err}")
+    if json_out:
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise LockError(f"bad niri JSON: {exc}") from exc
+    return proc.stdout.strip()
+
+
+def set_position(name: str, x: int, y: int) -> None:
+    niri("output", name, "position", "set", "--", str(int(x)), str(int(y)))
+
+
+# ------------------------------------------------------------- niri queries
+
+def outputs() -> dict:
+    return niri("outputs", json_out=True) or {}
+
+
+def workspaces() -> list:
+    return niri("workspaces", json_out=True) or []
+
+
+def windows() -> list:
+    return niri("windows", json_out=True) or []
+
+
+def focused_window() -> dict | None:
+    return niri("focused-window", json_out=True)
+
+
+def is_game(win: dict | None) -> bool:
+    if not win:
+        return False
+    # Match on the window title only: app_id "steam_proton" is shared by every
+    # Proton game, and "Genshin Map Overlay" deliberately does not match.
+    title = (win.get("title") or "").lower()
+    return GAME_TITLE in title
+
+
+def game_window() -> dict | None:
+    fw = focused_window()
+    if is_game(fw):
+        return fw
+    for win in windows():
+        if is_game(win):
+            return win
+    return None
+
+
+def output_of_workspace(workspace_id: int | None) -> str | None:
+    if workspace_id is None:
+        return None
+    for ws in workspaces():
+        if ws.get("id") == workspace_id:
+            return ws.get("output")
+    return None
+
+
+# ---------------------------------------------------------- pointer position
+
+def x_displays() -> list[str]:
+    out: list[str] = []
+    if os.environ.get("DISPLAY"):
+        out.append(os.environ["DISPLAY"])
+    for path in sorted(glob.glob("/tmp/.X11-unix/X*")):
+        num = path.rsplit("X", 1)[-1]
+        disp = f":{num}"
+        if disp not in out:
+            out.append(disp)
+    return out
+
+
+def pointer_position() -> tuple[int, int] | None:
+    """Global pointer position from Xwayland.
+
+    xwayland-satellite lays the X root out with the same logical coordinates
+    niri uses (verified: 5120x1440 root for DP-2 + HDMI-A-1), so this can be
+    compared with niri output geometry directly.
+    """
+    try:
+        from Xlib import display as xdisplay
+    except Exception:
+        return None
+    for disp in x_displays():
+        d = None
+        try:
+            d = xdisplay.Display(disp)
+            q = d.screen().root.query_pointer()
+            return int(q.root_x), int(q.root_y)
+        except Exception:
+            continue
+        finally:
+            if d is not None:
+                try:
+                    d.close()
+                except Exception:
+                    pass
+    return None
+
+
+def pointer_on_output(output: str, outs: dict | None = None) -> bool:
+    outs = outs if outs is not None else outputs()
+    geo = (outs.get(output) or {}).get("logical")
+    pos = pointer_position()
+    if not geo or pos is None:
+        # No X connection (e.g. early at login) or unknown output: don't block
+        # locking on a check we cannot make.
+        return True
+    x, y = pos
+    return (geo["x"] <= x < geo["x"] + geo["width"]
+            and geo["y"] <= y < geo["y"] + geo["height"])
+
+
+# -------------------------------------------------------------------- state
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    _mkdirs()
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def clear_state() -> None:
+    try:
+        STATE_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def manual_off() -> bool:
+    return MANUAL_OFF.exists()
+
+
+def set_manual_off(enabled: bool) -> None:
+    _mkdirs()
+    if enabled:
+        MANUAL_OFF.write_text(time.strftime("%Y-%m-%dT%H:%M:%S\n"), encoding="utf-8")
+    else:
+        try:
+            MANUAL_OFF.unlink()
+        except FileNotFoundError:
+            pass
+
+
+# -------------------------------------------------------------- lock/unlock
+
+def lock(force: bool = False) -> dict:
+    fw = focused_window()
+    focused_game = is_game(fw)
+    if not focused_game and not force:
+        raise LockError("Genshin Impact is not focused")
+
+    win = fw if focused_game else game_window()
+    if not win:
+        raise LockError("no Genshin Impact window found")
+
+    target = output_of_workspace(win.get("workspace_id"))
+    if not target:
+        raise LockError("could not determine the game's output")
+
+    outs = outputs()
+    if target not in outs or not (outs[target] or {}).get("logical"):
+        raise LockError(f"output {target!r} not found in niri outputs")
+
+    cur = load_state()
+    if cur.get("locked") and cur.get("target") == target:
+        return cur  # already locked
+    if cur.get("locked"):
+        unlock(quiet=True)
+
+    tgeo = outs[target]["logical"]
+
+    saved = {
+        name: {"x": o["logical"]["x"], "y": o["logical"]["y"]}
+        for name, o in outs.items()
+        if name != target and o.get("logical")
+    }
+
+    # Persist first: if anything below fails, `off` can still restore.
+    state = {
+        "locked": True,
+        "target": target,
+        "saved": saved,
+        "gap": GAP,
+        "since": int(time.time()),
+    }
+    save_state(state)
+
+    failures = []
+    for i, name in enumerate(sorted(saved)):
+        x = tgeo["x"] + tgeo["width"] + GAP + i * (GAP + 1)
+        y = tgeo["y"]
+        try:
+            set_position(name, x, y)
+        except LockError as exc:
+            failures.append(f"{name}: {exc}")
+
+    if failures:
+        log("lock: failed to move " + "; ".join(failures))
+    log(f"locked to {target} (moved {sorted(saved)} beyond a {GAP}px gap)")
+    return state
+
+
+def reapply(state: dict) -> bool:
+    """Re-create the gap if something reset the temporary output positions
+    (niri config reload, display tooling, ...)."""
+    outs = outputs()
+    tgeo = (outs.get(state.get("target")) or {}).get("logical")
+    if not tgeo:
+        return False
+    changed = False
+    for i, name in enumerate(sorted(state.get("saved") or {})):
+        geo = (outs.get(name) or {}).get("logical")
+        if not geo:
+            continue
+        x = tgeo["x"] + tgeo["width"] + GAP + i * (GAP + 1)
+        y = tgeo["y"]
+        if (geo["x"], geo["y"]) != (x, y):
+            set_position(name, x, y)
+            changed = True
+    return changed
+
+
+def unlock(quiet: bool = False) -> bool:
+    cur = load_state()
+    if not cur.get("locked"):
+        clear_state()
+        return False
+
+    restored = []
+    for name, pos in sorted((cur.get("saved") or {}).items()):
+        try:
+            set_position(name, pos["x"], pos["y"])
+            restored.append(name)
+        except LockError as exc:
+            log(f"unlock: could not restore {name}: {exc}")
+    clear_state()
+    log(f"unlocked (restored {restored})")
+    if not quiet:
+        print("unlocked")
+    return True
+
+
+def status() -> dict:
+    cur = load_state()
+    info = {
+        "locked": bool(cur.get("locked")),
+        "target": cur.get("target"),
+        "saved": cur.get("saved") or {},
+        "manual_off": manual_off(),
+        "niri_socket": niri_socket(),
+        "pointer": pointer_position(),
+    }
+    try:
+        info["outputs"] = {
+            name: {"x": o["logical"]["x"], "y": o["logical"]["y"]}
+            for name, o in outputs().items()
+            if o.get("logical")
+        }
+    except LockError as exc:
+        info["outputs_error"] = str(exc)
+    return info
+
+
+# -------------------------------------------------------------------- watch
+
+def watch() -> int:
+    _mkdirs()
+    lock_fh = WATCH_LOCK.open("w")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("genshin-cursor-lock: watch already running", file=sys.stderr)
+        return 1
+
+    stopping = False
+
+    def _stop(signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    log("watch: started")
+    last_reapply = 0.0
+
+    while not stopping:
+        try:
+            fw = focused_window()
+        except LockError as exc:
+            log(f"watch: {exc}")
+            time.sleep(1.0)
+            continue
+
+        try:
+            if is_game(fw):
+                if manual_off():
+                    if load_state().get("locked"):
+                        unlock(quiet=True)
+                elif not load_state().get("locked"):
+                    target = output_of_workspace(fw.get("workspace_id"))
+                    if target and pointer_on_output(target):
+                        lock()
+                else:
+                    now = time.monotonic()
+                    if now - last_reapply > 5.0:
+                        last_reapply = now
+                        if reapply(load_state()):
+                            log("watch: re-applied the gap (positions had been reset)")
+            else:
+                if manual_off():
+                    set_manual_off(False)
+                if load_state().get("locked"):
+                    unlock(quiet=True)
+        except LockError as exc:
+            log(f"watch: {exc}")
+
+        time.sleep(POLL_SECONDS)
+
+    log("watch: stopping, restoring outputs")
+    try:
+        unlock(quiet=True)
+    finally:
+        set_manual_off(False)
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
+    return 0
+
+
+# ---------------------------------------------------------------------- CLI
+
+def cmd_on(args) -> int:
+    set_manual_off(False)
+    try:
+        state = lock(force=args.force)
+    except LockError as exc:
+        if "not focused" in str(exc):
+            print("armed: Genshin Impact is not focused; will lock when it is")
+            return 0
+        print(f"genshin-cursor-lock: {exc}", file=sys.stderr)
+        return 1
+    print(f"locked: pointer confined to {state.get('target')}")
+    return 0
+
+
+def cmd_off(_args) -> int:
+    set_manual_off(True)
+    unlock()
+    print("auto-lock paused until Genshin Impact loses focus")
+    return 0
+
+
+def cmd_restore(_args) -> int:
+    # Unlock without pausing auto-lock (used by the service's ExecStop).
+    unlock()
+    return 0
+
+
+def cmd_toggle(_args) -> int:
+    if load_state().get("locked"):
+        return cmd_off(None)
+    return cmd_on(argparse.Namespace(force=False))
+
+
+def cmd_status(args) -> int:
+    info = status()
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    print(f"locked:      {'yes' if info['locked'] else 'no'}")
+    if info["locked"]:
+        print(f"target:      {info['target']}")
+        for name, pos in info["saved"].items():
+            print(f"  restore {name}: {pos['x']},{pos['y']}")
+    print(f"auto-paused: {'yes' if info['manual_off'] else 'no'}")
+    print(f"pointer:     {info['pointer']}")
+    if info.get("outputs"):
+        print("outputs:")
+        for name, pos in info["outputs"].items():
+            print(f"  {name}: {pos['x']},{pos['y']}")
+    if info.get("outputs_error"):
+        print(f"outputs:     {info['outputs_error']}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="genshin-cursor-lock",
+        description="Confine the mouse to Genshin Impact's monitor while it is focused.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_on = sub.add_parser("on", help="lock now")
+    p_on.add_argument("--force", action="store_true", help="lock even if Genshin is not focused")
+    p_on.set_defaults(func=cmd_on)
+
+    p_off = sub.add_parser("off", help="unlock and pause auto-locking")
+    p_off.set_defaults(func=cmd_off)
+
+    p_tog = sub.add_parser("toggle", help="on/off")
+    p_tog.set_defaults(func=cmd_toggle)
+
+    p_restore = sub.add_parser("restore", help="unlock without pausing auto-lock")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_status = sub.add_parser("status", help="show state")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_watch = sub.add_parser("watch", help="daemon for the systemd service")
+    p_watch.set_defaults(func=lambda _a: watch())
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

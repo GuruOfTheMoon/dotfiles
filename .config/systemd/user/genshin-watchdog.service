@@ -1,0 +1,12 @@
+[Unit]
+Description=Genshin Impact freeze watchdog (X11 ping + winedbg stack capture)
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/genshin-watchdog
+Restart=always
+RestartSec=15
+Nice=10
+
+[Install]
+WantedBy=default.target

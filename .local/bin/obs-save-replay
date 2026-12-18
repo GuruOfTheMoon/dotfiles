@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+// Speichert den OBS-Replay-Puffer über den obs-websocket-Server (v5).
+// Nötig unter Wayland/niri, wo OBS-Hotkeys nur bei fokussiertem Fenster greifen.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const CONF = join(homedir(), '.config/obs-studio/plugin_config/obs-websocket/config.json');
+
+function notify(msg, urgency = 'normal') {
+  try {
+    execFileSync('notify-send', ['-a', 'OBS Replay', '-u', urgency, 'OBS Replay', msg], { timeout: 1500 });
+  } catch {}
+}
+
+let cfg;
+try {
+  cfg = JSON.parse(readFileSync(CONF, 'utf8'));
+} catch (e) {
+  notify('Konfiguration nicht lesbar: ' + e.message);
+  process.exit(1);
+}
+if (!cfg.server_enabled) {
+  notify('OBS-WebSocket-Server ist deaktiviert. OBS neu starten oder unter Tools → WebSocket-Server-Einstellungen aktivieren.');
+  process.exit(1);
+}
+
+const url = `ws://127.0.0.1:${cfg.server_port || 4455}`;
+const ws = new WebSocket(url);
+let identified = false;
+let finished = false;
+
+const fail = (msg) => {
+  if (finished) return;
+  finished = true;
+  notify(msg);
+  try { ws.close(); } catch {}
+  process.exit(1);
+};
+
+const timer = setTimeout(() => fail('Zeitüberschreitung bei der Verbindung zu OBS.'), 4000);
+
+ws.addEventListener('error', () => fail('OBS nicht erreichbar (läuft OBS? WebSocket-Server aktiv?).'));
+
+ws.addEventListener('message', (ev) => {
+  let msg;
+  try { msg = JSON.parse(ev.data); } catch { return; }
+
+  if (msg.op === 0) { // Hello
+    const auth = msg.d?.authentication;
+    const d = { rpcVersion: 1 };
+    if (auth) {
+      const sha = (s) => createHash('sha256').update(s).digest('base64');
+      d.authentication = sha(sha(cfg.server_password + auth.salt) + auth.challenge);
+    }
+    ws.send(JSON.stringify({ op: 1, d }));
+  } else if (msg.op === 2) { // Identified
+    identified = true;
+    ws.send(JSON.stringify({
+      op: 6,
+      d: { requestType: 'SaveReplayBuffer', requestId: 'save-replay' },
+    }));
+  } else if (msg.op === 7 && msg.d?.requestId === 'save-replay') { // RequestResponse
+    clearTimeout(timer);
+    const st = msg.d.requestStatus;
+    if (st?.result) {
+      finished = true;
+      ws.close();
+      process.exit(0);
+    } else {
+      fail('Replay-Puffer konnte nicht gespeichert werden: ' + (st?.comment || `Code ${st?.code}`));
+    }
+  }
+});
+
+ws.addEventListener('close', () => {
+  if (!finished && !identified) fail('Verbindung zu OBS wurde geschlossen.');
+});

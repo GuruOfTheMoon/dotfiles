@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep ONLYOFFICE windows maximized (remove OnlyOffice CSD shadow margin)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/onlyoffice-maximize-watch
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""X11 liveness probe for a Wine window via _NET_WM_PING.
+
+Exit codes:
+  0  pong received within timeout  -> client event loop is alive
+  1  no pong within timeout        -> window is unresponsive (hang)
+  2  window not found / X error    -> not a hang signal
+"""
+import glob
+import os
+import select
+import sys
+import time
+
+from Xlib import X, display, protocol
+from Xlib.error import XError
+
+
+def candidate_displays(explicit=None):
+    if explicit:
+        return [explicit]
+    out = []
+    if os.environ.get("DISPLAY"):
+        out.append(os.environ["DISPLAY"])
+    for path in sorted(glob.glob("/tmp/.X11-unix/X*")):
+        try:
+            num = path.rsplit("X", 1)[1]
+        except IndexError:
+            continue
+        disp = f":{num}"
+        if disp not in out:
+            out.append(disp)
+    return out or [":0"]
+
+
+def find_window(d, pid=None, match=None):
+    """Return the largest viewable window matching pid and/or name substring."""
+    root = d.screen().root
+    atom_pid = d.intern_atom("_NET_WM_PID")
+    atom_name = d.intern_atom("_NET_WM_NAME")
+    best, best_area = None, 0
+
+    def walk(win, depth=0):
+        nonlocal best, best_area
+        if depth > 6:
+            return
+        try:
+            if win.get_attributes().map_state == X.IsViewable:
+                ok = True
+                if pid is not None:
+                    prop = win.get_full_property(atom_pid, X.AnyPropertyType)
+                    ok = prop is not None and len(prop.value) > 0 and int(prop.value[0]) == pid
+                if ok and match is not None:
+                    name = ""
+                    try:
+                        prop = win.get_full_property(atom_name, X.AnyPropertyType)
+                        if prop is not None:
+                            val = prop.value
+                            name = val.decode("utf-8", "replace") if isinstance(val, bytes) else str(val)
+                    except XError:
+                        pass
+                    try:
+                        cls = " ".join(win.get_wm_class() or ())
+                    except XError:
+                        cls = ""
+                    ok = match.lower() in (name + " " + cls).lower()
+                if ok:
+                    geo = win.get_geometry()
+                    area = geo.width * geo.height
+                    if area > best_area:
+                        best, best_area = win, area
+            for child in win.query_tree().children:
+                walk(child, depth + 1)
+        except XError:
+            pass
+
+    walk(root)
+    return best, best_area
+
+
+def probe(d, win, timeout):
+    root = d.screen().root
+    try:
+        root.change_attributes(event_mask=X.SubstructureNotifyMask)
+    except XError as exc:
+        print(f"cannot select root events: {exc}", file=sys.stderr)
+        return 2
+
+    wm_protocols = d.intern_atom("WM_PROTOCOLS")
+    net_wm_ping = d.intern_atom("_NET_WM_PING")
+    stamp = int(time.time() * 1000) & 0xFFFFFFFF
+
+    ev = protocol.event.ClientMessage(
+        window=win,
+        client_type=wm_protocols,
+        data=(32, [net_wm_ping, stamp, win.id, 0, 0]),
+    )
+    try:
+        win.send_event(ev, event_mask=0)
+        d.flush()
+    except XError as exc:
+        print(f"send failed: {exc}", file=sys.stderr)
+        return 2
+
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 1
+        readable, _, _ = select.select([d.fileno()], [], [], remaining)
+        if not readable:
+            return 1
+        while d.pending_events():
+            e = d.next_event()
+            if e.type != X.ClientMessage:
+                continue
+            try:
+                data = e.data[1]
+                if data[0] == net_wm_ping and data[2] == win.id:
+                    return 0
+            except Exception:
+                pass
+
+
+def main():
+    explicit = None
+    pid = None
+    match = None
+    timeout = 2.0
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--pid" and i + 1 < len(args):
+            pid = int(args[i + 1]); i += 2
+        elif args[i] == "--match" and i + 1 < len(args):
+            match = args[i + 1]; i += 2
+        elif args[i] == "--timeout" and i + 1 < len(args):
+            timeout = float(args[i + 1]); i += 2
+        elif args[i] == "--display" and i + 1 < len(args):
+            explicit = args[i + 1]; i += 2
+        else:
+            i += 1
+
+    if pid is None and match is None:
+        print("need --pid or --match", file=sys.stderr)
+        return 2
+
+    last_err = None
+    for disp in candidate_displays(explicit):
+        try:
+            d = display.Display(disp)
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{disp}: {exc}"
+            continue
+        win, area = find_window(d, pid=pid, match=match)
+        if win is None:
+            last_err = f"{disp}: window not found"
+            d.close()
+            continue
+        rc = probe(d, win, timeout)
+        print(f"display={disp} window=0x{win.id:x} area={area} pong={'yes' if rc == 0 else 'no'}")
+        d.close()
+        return rc
+
+    print(last_err or "no X display", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

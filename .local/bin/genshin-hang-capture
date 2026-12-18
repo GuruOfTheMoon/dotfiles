@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# genshin-hang-capture — collect a freeze report for Genshin Impact under Wine.
+#
+# Usage: genshin-hang-capture [--pid N] [--reason TEXT]
+# Writes everything to $GAME_DIR/hang-reports/<timestamp>-pid<N>/
+# Never kills the game. Safe to run while it is frozen.
+
+set -uo pipefail
+
+GAME_DIR="${GAME_DIR:-/home/guru/Games/genshin-impact}"
+PREFIX="${PREFIX:-$GAME_DIR/prefix}"
+PROC_NAME="${GAME_PROC:-GenshinImpact.e}"     # /proc/<pid>/comm (15 chars)
+EXE_NAME="${GAME_EXE:-GenshinImpact.exe}"     # name shown by winedbg
+RUNNER="${RUNNER:-}"
+
+REASON="manual"
+PID=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pid)     PID="${2:-}"; shift 2 ;;
+        --reason)  REASON="${2:-}"; shift 2 ;;
+        -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+        *)         shift ;;
+    esac
+done
+
+[ -z "$PID" ] && PID="$(pgrep -x "$PROC_NAME" 2>/dev/null | head -1)"
+if [ -z "$PID" ] || [ ! -d "/proc/$PID" ]; then
+    echo "genshin-hang-capture: no process '$PROC_NAME' found" >&2
+    notify-send -u normal -a "Genshin Watchdog" \
+        "Kein laufender Genshin-Prozess" 2>/dev/null || true
+    exit 1
+fi
+
+OUT="$GAME_DIR/hang-reports/$(date +%Y%m%d-%H%M%S)-pid${PID}"
+mkdir -p "$OUT"
+
+export WINEPREFIX="$PREFIX"
+export WINEDEBUG=-all
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+
+# --- helper: find the Wine runner that owns this prefix ----------------------
+find_runner() {
+    if [ -n "$RUNNER" ] && [ -x "$RUNNER/bin/winedbg" ]; then
+        echo "$RUNNER"; return
+    fi
+    if [ -f "$GAME_DIR/config.json" ]; then
+        local cfg
+        cfg="$(python3 - "$GAME_DIR/config.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    w = d.get("game", {}).get("wine", {})
+    b, s = w.get("builds", ""), w.get("selected", "")
+    if b and s:
+        print(f"{b}/{s}")
+except Exception:
+    pass
+PY
+)"
+        if [ -n "$cfg" ] && [ -x "$cfg/bin/winedbg" ]; then
+            echo "$cfg"; return
+        fi
+    fi
+    # wineserver whose WINEPREFIX matches ours
+    local ws exe
+    for ws in $(pgrep -x wineserver 2>/dev/null); do
+        if tr '\0' '\n' < "/proc/$ws/environ" 2>/dev/null | grep -qx "WINEPREFIX=$PREFIX"; then
+            exe="$(readlink -f "/proc/$ws/exe" 2>/dev/null)" || continue
+            [ -n "$exe" ] && { dirname "$(dirname "$exe")"; return; }
+        fi
+    done
+    # last resort: wine loader on the game's command line
+    local line
+    line="$(pgrep -af "$EXE_NAME" 2>/dev/null | grep -o "/[^ ']*/bin/wine" | head -1)"
+    [ -n "$line" ] && dirname "$(dirname "$line")"
+}
+
+RUNNER="$(find_runner)"
+
+# --- meta --------------------------------------------------------------------
+THREADS="$(ls "/proc/$PID/task" 2>/dev/null | wc -l)"
+{
+    echo "date:        $(date -Is)"
+    echo "reason:      $REASON"
+    echo "pid:         $PID"
+    echo "comm:        $(cat "/proc/$PID/comm" 2>/dev/null)"
+    echo "exe:         $(readlink -f "/proc/$PID/exe" 2>/dev/null)"
+    echo "cmdline:     $(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null)"
+    echo "state:       $(awk '{print $3}' "/proc/$PID/stat" 2>/dev/null)"
+    echo "threads:     $THREADS"
+    echo "start_ticks: $(awk '{print $22}' "/proc/$PID/stat" 2>/dev/null)"
+    echo "uptime_s:    $(awk '{print $1}' /proc/uptime)"
+    echo "prefix:      $PREFIX"
+    echo "runner:      ${RUNNER:-unknown}"
+    echo "host:        $(uname -srm)"
+    echo "session:     $(loginctl show-session "$(loginctl | awk -v u="$USER" '$3==u {print $1; exit}')" -p Type --value 2>/dev/null)"
+} > "$OUT/meta.txt"
+
+# --- liveness probe ----------------------------------------------------------
+genshin-ping --pid "$PID" --timeout 3 > "$OUT/ping.txt" 2>&1
+echo "ping_exit: $?" >> "$OUT/ping.txt"
+
+# --- process snapshots -------------------------------------------------------
+ps -L -o pid,tid,stat,pcpu,psr,wchan:40,comm -p "$PID" --sort=-pcpu > "$OUT/ps-threads.txt" 2>&1
+cat "/proc/$PID/status"        > "$OUT/proc-status.txt" 2>&1
+cat "/proc/$PID/io"            > "$OUT/proc-io.txt" 2>&1
+cat "/proc/$PID/smaps_rollup"  > "$OUT/proc-mem.txt" 2>&1
+cat "/proc/$PID/limits"        > "$OUT/proc-limits.txt" 2>&1
+
+# per-thread CPU over a 1 s window + wchan
+python3 - "$PID" > "$OUT/thread-cpu.txt" 2>&1 <<'PY'
+import os, sys, time
+pid = int(sys.argv[1])
+
+def snap():
+    out = {}
+    base = f"/proc/{pid}/task"
+    for tid in os.listdir(base):
+        try:
+            stat = open(f"{base}/{tid}/stat").read()
+            end = stat.rindex(")")
+            comm = stat[stat.index("(") + 1:end]
+            f = stat[end + 2:].split()
+            ticks = int(f[11]) + int(f[12])
+            try:
+                wchan = open(f"{base}/{tid}/wchan").read().strip() or "-"
+            except Exception:
+                wchan = "?"
+            out[tid] = (ticks, f[0], comm, wchan)
+        except Exception:
+            pass
+    return out
+
+a = snap()
+time.sleep(1.0)
+b = snap()
+rows = []
+for tid, (ticks, state, comm, wchan) in b.items():
+    prev = a.get(tid)
+    delta = ticks - prev[0] if prev else 0
+    rows.append((delta, state, comm, wchan, tid))
+rows.sort(reverse=True)
+print(f"{'tid':>8} {'cpu%':>6} {'st':>3}  {'wchan':<28} comm")
+for delta, state, comm, wchan, tid in rows:
+    print(f"{tid:>8} {delta:>6} {state:>3}  {wchan[:28]:<28} {comm}")
+PY
+
+# --- Wine debugger backtraces ------------------------------------------------
+: > "$OUT/winedbg.txt"
+if [ -n "$RUNNER" ] && [ -x "$RUNNER/bin/winedbg" ]; then
+    printf 'info process\nquit\n' \
+        | timeout 20 "$RUNNER/bin/winedbg" > "$OUT/winedbg-processes.txt" 2>&1
+    WPID="$(grep -oE "^[ =>]*[0-9a-fA-F]+[[:space:]]+[0-9]+[[:space:]].*'${EXE_NAME//./\\.}'" \
+        "$OUT/winedbg-processes.txt" 2>/dev/null | head -1 | awk '{print $1}' | tr -d '=>')"
+    {
+        echo "### wine pid: ${WPID:-not found}"
+        echo
+        echo "### info thread"
+        echo
+    } >> "$OUT/winedbg.txt"
+    if [ -n "$WPID" ]; then
+        printf 'info thread\nbt all\nquit\n' \
+            | timeout 180 "$RUNNER/bin/winedbg" "0x$WPID" \
+            >> "$OUT/winedbg.txt" 2>&1
+        echo "$WPID" > "$OUT/winedbg.wpid"
+    else
+        echo "could not resolve wine pid; see winedbg-processes.txt" >> "$OUT/winedbg.txt"
+    fi
+else
+    echo "no usable runner/winedbg found" >> "$OUT/winedbg.txt"
+fi
+
+# never leave the debuggee suspended if the debugger timed out
+kill -CONT "$PID" 2>/dev/null || true
+
+# --- kernel / GPU / session --------------------------------------------------
+journalctl -k -b --no-pager 2>/dev/null | tail -400 > "$OUT/kernel.txt"
+{
+    for f in /sys/class/drm/card*/device/gpu_busy_percent \
+             /sys/class/drm/card*/device/mem_info_vram_used \
+             /sys/class/drm/card*/device/mem_info_vram_total \
+             /sys/class/drm/card*/device/pp_dpm_sclk \
+             /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+        [ -r "$f" ] && { echo "--- $f"; cat "$f"; }
+    done
+    for f in /sys/class/drm/card*/device/hwmon/hwmon*/temp*_input; do
+        [ -r "$f" ] && { echo "--- $f"; cat "$f"; }
+    done
+    command -v sensors >/dev/null && { echo "--- sensors"; sensors 2>/dev/null; }
+    echo "--- free"; free -h
+    echo "--- loadavg"; cat /proc/loadavg
+} > "$OUT/gpu-system.txt" 2>&1
+
+NIRI_SOCK="$(ls -t /run/user/$(id -u)/niri.wayland-*.sock 2>/dev/null | head -1)"
+{
+    if [ -n "$NIRI_SOCK" ]; then
+        NIRI_SOCKET="$NIRI_SOCK" niri msg windows 2>&1
+        echo
+        NIRI_SOCKET="$NIRI_SOCK" niri msg outputs 2>&1
+    else
+        echo "no niri socket"
+    fi
+} > "$OUT/niri.txt" 2>&1
+
+# --- screenshot --------------------------------------------------------------
+WL_DISP="$(basename "$(ls -t /run/user/$(id -u)/wayland-* 2>/dev/null | head -1)" 2>/dev/null)"
+if [ -n "$WL_DISP" ] && command -v grim >/dev/null; then
+    WAYLAND_DISPLAY="$WL_DISP" grim "$OUT/screen.png" 2>"$OUT/screen.err" \
+        || DISPLAY="${DISPLAY:-:1}" import -window root "$OUT/screen.png" 2>>"$OUT/screen.err"
+else
+    DISPLAY="${DISPLAY:-:1}" import -window root "$OUT/screen.png" 2>"$OUT/screen.err"
+fi
+rm -f "$OUT/screen.err"
+
+# --- game logs ---------------------------------------------------------------
+GAMELOG="$PREFIX/drive_c/users/$(id -un)/AppData/LocalLow/miHoYo/Genshin Impact/output_log.txt"
+{
+    echo "### $GAMELOG"
+    tail -120 "$GAMELOG" 2>&1
+} > "$OUT/game-log-tail.txt"
+
+# --- summary -----------------------------------------------------------------
+{
+    echo "Genshin freeze report: $OUT"
+    echo
+    sed -n '1,12p' "$OUT/meta.txt"
+    echo
+    echo "ping: $(tr '\n' ' ' < "$OUT/ping.txt")"
+    echo "top threads:"
+    sed -n '1,8p' "$OUT/thread-cpu.txt"
+    echo
+    echo "last game log line:"
+    grep -E '^\[' "$GAMELOG" 2>/dev/null | tail -1
+} > "$OUT/summary.txt"
+
+notify-send -u critical -a "Genshin Watchdog" \
+    "Genshin hängt – Bericht gesichert" \
+    "$OUT" 2>/dev/null || true
+
+echo "$OUT"

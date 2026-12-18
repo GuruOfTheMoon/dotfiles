@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Keep ONLYOFFICE's X11 windows in the "maximized" decoration state.
+
+OnlyOffice draws a client-side shadow margin around its window and advertises
+it via _GTK_FRAME_EXTENTS (26 px left/right, 24/28 px top/bottom).  Under niri
+the window is tiled/maximized by the compositor, but xwayland-satellite does
+not support the X11 maximize state, so OnlyOffice never learns about it and
+keeps drawing the shadow.  The visible app content therefore sits inset inside
+the tile and the compositor's focus ring shows through the transparent margin.
+
+Setting _NET_WM_STATE_MAXIMIZED_VERT/_HORZ on the app window makes OnlyOffice
+switch to its internal "maximized" mode, which removes the shadow margin.  This
+watcher applies that state once to every ONLYOFFICE window that still has a
+shadow margin (and again only if the shadow comes back, e.g. after the app
+recreates the window).
+"""
+
+import ctypes
+import ctypes.util
+import glob
+import os
+import sys
+import time
+
+ONLYOFFICE_CLASS = b"ONLYOFFICE"
+
+
+def find_display():
+    """Use the DISPLAY of the running xwayland-satellite instance."""
+    for comm in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if open(comm).read().strip() != "xwayland-satellite":
+                continue
+            pid = comm.split("/")[2]
+            for entry in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
+                if entry.startswith(b"DISPLAY="):
+                    return entry.split(b"=", 1)[1].decode()
+        except OSError:
+            continue
+    return os.environ.get("DISPLAY", ":1")
+
+
+X = ctypes.CDLL(ctypes.util.find_library("X11"))
+
+X.XOpenDisplay.restype = ctypes.c_void_p
+X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XDefaultRootWindow.restype = ctypes.c_ulong
+X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+X.XInternAtom.restype = ctypes.c_ulong
+X.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+X.XQueryTree.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+    ctypes.POINTER(ctypes.c_uint),
+]
+X.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_long,
+    ctypes.c_long,
+    ctypes.c_int,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
+]
+X.XChangeProperty.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_int,
+]
+X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X.XFree.argtypes = [ctypes.c_void_p]
+
+
+class XClassHint(ctypes.Structure):
+    _fields_ = [("res_name", ctypes.c_char_p), ("res_class", ctypes.c_char_p)]
+
+
+X.XGetClassHint.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XClassHint)]
+
+# Windows disappear between enumeration and property access; ignore the X error
+# instead of letting the default handler terminate the process.
+_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _ignore_error(_display, _event):
+    return 0
+
+
+_error_cb = _ERROR_HANDLER(_ignore_error)
+X.XSetErrorHandler.argtypes = [_ERROR_HANDLER]
+X.XSetErrorHandler(_error_cb)
+
+ATOM_NAMES = [
+    "_NET_WM_STATE",
+    "_NET_WM_STATE_MAXIMIZED_VERT",
+    "_NET_WM_STATE_MAXIMIZED_HORZ",
+    "_NET_WM_STATE_FULLSCREEN",
+    "_GTK_FRAME_EXTENTS",
+    "_NET_WM_WINDOW_TYPE",
+    "_NET_WM_WINDOW_TYPE_NORMAL",
+]
+
+
+def get_prop(display, window, atom):
+    actual_type = ctypes.c_ulong()
+    actual_format = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bytes_after = ctypes.c_ulong()
+    prop = ctypes.POINTER(ctypes.c_ubyte)()
+    status = X.XGetWindowProperty(
+        display,
+        window,
+        atom,
+        0,
+        1024,
+        0,
+        0,
+        ctypes.byref(actual_type),
+        ctypes.byref(actual_format),
+        ctypes.byref(nitems),
+        ctypes.byref(bytes_after),
+        ctypes.byref(prop),
+    )
+    if status != 0 or not prop:
+        return None
+    try:
+        if actual_format.value == 32:
+            values = ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))
+            return [values[i] for i in range(nitems.value)]
+        return ctypes.string_at(prop, nitems.value)
+    finally:
+        X.XFree(prop)
+
+
+def set_maximized(display, window, vert, horz):
+    state = (ctypes.c_ulong * 2)(vert, horz)
+    X.XChangeProperty(
+        display,
+        window,
+        ATOMS["_NET_WM_STATE"],
+        4,  # XA_ATOM
+        32,
+        0,  # PropModeReplace
+        ctypes.cast(state, ctypes.c_char_p),
+        2,
+    )
+    X.XSync(display, 0)
+
+
+ATOMS = {}
+DISPLAY = None
+ROOT = None
+
+
+def connect():
+    global DISPLAY, ROOT, ATOMS
+    DISPLAY = find_display()
+    display = X.XOpenDisplay(DISPLAY.encode())
+    if not display:
+        return None
+    ROOT = X.XDefaultRootWindow(display)
+    ATOMS = {name: X.XInternAtom(display, name.encode(), 0) for name in ATOM_NAMES}
+    return display
+
+
+def main():
+    display = None
+    while True:
+        if not display:
+            display = connect()
+            if not display:
+                time.sleep(2)
+                continue
+            print(f"watching ONLYOFFICE windows on DISPLAY={DISPLAY}", flush=True)
+        try:
+            root_ret = ctypes.c_ulong()
+            parent_ret = ctypes.c_ulong()
+            children = ctypes.POINTER(ctypes.c_ulong)()
+            count = ctypes.c_uint()
+            if (
+                X.XQueryTree(
+                    display,
+                    ROOT,
+                    ctypes.byref(root_ret),
+                    ctypes.byref(parent_ret),
+                    ctypes.byref(children),
+                    ctypes.byref(count),
+                )
+                == 0
+            ):
+                display = None
+                time.sleep(1)
+                continue
+
+            for index in range(count.value):
+                window = children[index]
+                hint = XClassHint()
+                if not X.XGetClassHint(display, window, ctypes.byref(hint)):
+                    continue
+                if (hint.res_class or b"") != ONLYOFFICE_CLASS:
+                    continue
+
+                window_type = get_prop(display, window, ATOMS["_NET_WM_WINDOW_TYPE"]) or []
+                if ATOMS["_NET_WM_WINDOW_TYPE_NORMAL"] not in window_type:
+                    continue
+
+                state = get_prop(display, window, ATOMS["_NET_WM_STATE"]) or []
+                if ATOMS["_NET_WM_STATE_FULLSCREEN"] in state:
+                    continue
+
+                extents = get_prop(display, window, ATOMS["_GTK_FRAME_EXTENTS"])
+                if not extents or not any(extents):
+                    # No client-side shadow margin: nothing to do.
+                    continue
+                if (
+                    ATOMS["_NET_WM_STATE_MAXIMIZED_VERT"] in state
+                    and ATOMS["_NET_WM_STATE_MAXIMIZED_HORZ"] in state
+                ):
+                    continue
+
+                set_maximized(
+                    display,
+                    window,
+                    ATOMS["_NET_WM_STATE_MAXIMIZED_VERT"],
+                    ATOMS["_NET_WM_STATE_MAXIMIZED_HORZ"],
+                )
+                print(
+                    f"maximized ONLYOFFICE window {hex(window)} (shadow margin removed)",
+                    flush=True,
+                )
+
+            if children:
+                X.XFree(children)
+        except Exception as exc:  # keep the watcher alive across X restarts
+            print(f"watch error: {exc}", file=sys.stderr, flush=True)
+            display = None
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

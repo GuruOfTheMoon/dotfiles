@@ -1,4 +1,4 @@
 // ────────────── Startup Applications ──────────────
 // https://github.com/YaLTeR/niri/wiki/Configuration:-Miscellaneous#spawn-sh-at-startup
-
+spawn-at-startup "niri" "msg" "action" "focus-monitor" "DP-2"
     spawn-at-startup "noctalia"
